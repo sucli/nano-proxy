@@ -32,13 +32,17 @@ curl -sSL -o "$INSTALL_DIR/nano-proxy" \
 chmod +x "$INSTALL_DIR/nano-proxy"
 
 # 下载配置模板
-echo -e "${GREEN}[2/3]${NC} 下载配置模板..."
+echo -e "${GREEN}[2/4]${NC} 下载配置模板..."
 mkdir -p "$INSTALL_DIR/templates"
 curl -sSL -o "$INSTALL_DIR/templates/config.json" \
     "https://raw.githubusercontent.com/sucli/nano-proxy/main/templates/config.json"
+curl -sSL -o "$INSTALL_DIR/templates/config-tls.json" \
+    "https://raw.githubusercontent.com/sucli/nano-proxy/main/templates/config-tls.json"
+curl -sSL -o "$INSTALL_DIR/templates/config-reality.json" \
+    "https://raw.githubusercontent.com/sucli/nano-proxy/main/templates/config-reality.json"
 
 # 创建软链接
-echo -e "${GREEN}[3/3]${NC} 创建命令链接..."
+echo -e "${GREEN}[4/4]${NC} 创建命令链接..."
 ln -sf "$INSTALL_DIR/nano-proxy" "$BIN_DIR/nano-proxy"
 
 echo ""

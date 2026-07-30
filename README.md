@@ -28,49 +28,57 @@ curl -sSL https://raw.githubusercontent.com/sucli/nano-proxy/main/install.sh | s
 ### 2. 初始化
 
 ```bash
+# 默认 vmess+ws（最简单）
 sudo nano-proxy init
-```
 
-脚本会自动完成：
-- 检测系统（Ubuntu / Debian / CentOS）
-- 下载安装 Xray-core（官方最新版）
-- 生成 UUID 和配置文件
-- 配置防火墙规则
-- 注册 systemd 服务（开机自启）
-- 启动 Xray
-- 输出客户端导入链接
+# 带 TLS（适合套 CDN）
+sudo nano-proxy init --tls
+
+# Reality 协议（抗封锁更强）
+sudo nano-proxy init --protocol reality
+```
 
 ### 3. 连接
 
-复制终端打印的 `vmess://` 链接，导入到你的客户端：
+复制终端打印的导入链接，粘贴到客户端即可。
 
-- **v2rayTun**（iOS/Android）：点击 + → 扫码/粘贴导入
-- **V2RayN**（Windows）：服务器 → 从剪贴板导入
-- **Shadowrocket**（iOS）：右上角 + → 类型选 Vmess → 粘贴链接
-- **V2RayX**（macOS）：Configure → Import
+支持的客户端：v2rayTun / V2RayN / Shadowrocket / V2RayX / Clash Meta
 
 ## 命令一览
 
 | 命令 | 说明 |
 |------|------|
-| `sudo nano-proxy init` | 一键初始化代理服务器 |
+| `sudo nano-proxy init [--tls] [--protocol]` | 一键初始化 |
 | `nano-proxy status` | 查看运行状态 |
-| `nano-proxy link` | 重新打印连接信息 |
-| `sudo nano-proxy config port 8443` | 修改端口 |
-| `sudo nano-proxy config path /secret` | 修改 WS 路径 |
+| `nano-proxy link` | 查看连接信息 |
+| `nano-proxy stats` | 流量统计 |
+| `sudo nano-proxy tls on/off` | 开关 TLS |
+| `sudo nano-proxy protocol vmess/reality` | 切换协议 |
+| `sudo nano-proxy client add <名称>` | 添加客户端 |
+| `sudo nano-proxy client list` | 列出所有客户端 |
+| `sudo nano-proxy client remove <名称>` | 删除客户端 |
 | `sudo nano-proxy uninstall` | 卸载清理 |
 
-## 默认配置
+## 协议对比
 
-| 项目 | 值 |
-|------|------|
-| 协议 | vmess |
-| 传输 | ws |
-| 端口 | 443 |
-| WS 路径 | /ws |
-| alterId | 0 |
+| | vmess+ws | vmess+ws+tls | vless+reality |
+|------|------|------|------|
+| 部署难度 | 极简 | 简单 | 简单 |
+| 需要域名 | 否 | 建议 | 否 |
+| 抗封锁 | 一般 | 好（套CDN） | 很好 |
+| 速度 | 快 | 中等 | 快 |
+| 适用场景 | 个人日常 | 长期稳定 | 高墙环境 |
 
-所有值都可以事后用 `nano-proxy config` 修改。
+## 客户端管理
+
+为每个设备分配独立 UUID，方便管理和定位问题：
+
+```bash
+sudo nano-proxy client add phone     # 给手机加一个
+sudo nano-proxy client add laptop    # 给笔记本加一个
+sudo nano-proxy client list          # 查看所有客户端
+sudo nano-proxy client remove phone  # 不用了就删
+```
 
 ## 支持的 VPS
 
@@ -97,13 +105,20 @@ sudo nano-proxy uninstall
 2. 运行 `nano-proxy status` 确认服务正常
 3. 运行 `journalctl -u xray -n 20` 查看日志
 
-**Q: 可以用 CDN 吗？**
+**Q: 怎么套 CDN？**
 
-可以。把地址改成 CDN 域名，客户端开启 TLS（填 CDN 的域名作为 host）。
+1. 用 `--tls` 初始化
+2. 在 Cloudflare 把域名 A 记录指向 VPS IP，开启代理（橙色云朵）
+3. 客户端地址填域名，TLS 开启，host 填域名
+4. 端口改成 CDN 支持的（Cloudflare 支持 443/8443/2053/2083/2087/2096）
+
+**Q: Reality 和 vmess 有什么区别？**
+
+Reality 是新一代协议，伪装成访问正规网站（如微软），更难被识别。但部分老客户端不支持。v2rayTun、V2RayN 6.x+、Shadowrocket 都支持。
 
 **Q: 和 x-ui 有什么区别？**
 
-x-ui 有 Web 面板，功能多，但也更重。nano-proxy 追求极致简单——没有面板、没有数据库、不装 Nginx、不申请证书。适合个人自用。
+x-ui 有 Web 面板，功能多，但也更重。nano-proxy 追求极致简单——没有面板、没有数据库、不装 Nginx。适合个人自用。
 
 ## 协议
 

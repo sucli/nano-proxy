@@ -20,6 +20,7 @@ XRAY_DIR="/usr/local/xray"
 XRAY_BIN="$XRAY_DIR/xray"
 XRAY_CONFIG="$CONFIG_DIR/config.json"
 XRAY_SERVICE="/etc/systemd/system/xray.service"
+CLIENTS_FILE="$CONFIG_DIR/clients"
 
 # ============================================================
 # 工具函数
@@ -39,6 +40,13 @@ need_root() {
     if [[ $EUID -ne 0 ]]; then
         die "请用 root 运行: sudo nano-proxy $1"
     fi
+}
+
+load_info() {
+    if [ ! -f "$CONFIG_DIR/info" ]; then
+        die "未初始化，请先运行: sudo nano-proxy init"
+    fi
+    source "$CONFIG_DIR/info"
 }
 
 # ============================================================
@@ -63,100 +71,56 @@ detect_os() {
 }
 
 get_ip() {
-    local ip
-    # 多种方式获取公网 IP
-    ip=$(curl -s4 --connect-timeout 3 ifconfig.me 2>/dev/null)          || \
-    ip=$(curl -s4 --connect-timeout 3 ipinfo.io/ip 2>/dev/null)         || \
-    ip=$(curl -s4 --connect-timeout 3 icanhazip.com 2>/dev/null)        || \
-    ip=$(curl -s4 --connect-timeout 3 api.ipify.org 2>/dev/null)        || \
-    ip=$(curl -s4 --connect-timeout 3 checkip.amazonaws.com 2>/dev/null)
-    echo "$ip"
+    curl -s4 --connect-timeout 3 ifconfig.me 2>/dev/null          || \
+    curl -s4 --connect-timeout 3 ipinfo.io/ip 2>/dev/null         || \
+    curl -s4 --connect-timeout 3 icanhazip.com 2>/dev/null        || \
+    curl -s4 --connect-timeout 3 api.ipify.org 2>/dev/null        || \
+    curl -s4 --connect-timeout 3 checkip.amazonaws.com 2>/dev/null
 }
 
-# ============================================================
-# init — 一键初始化
-# ============================================================
+gen_uuid() {
+    cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen 2>/dev/null || \
+        python3 -c "import uuid; print(uuid.uuid4())" 2>/dev/null
+}
 
-cmd_init() {
-    need_root "init"
-
-    echo ""
-    echo -e "${CYAN}╔══════════════════════════════════════╗${NC}"
-    echo -e "${CYAN}║     nano-proxy 一键初始化           ║${NC}"
-    echo -e "${CYAN}╚══════════════════════════════════════╝${NC}"
-    echo ""
-
-    # --- 1. 检测系统 ---
-    detect_os
-    ok "系统检测: ${OS} (${ARCH})"
-
-    # --- 2. 获取 IP ---
-    info "正在获取公网 IP..."
-    IP=$(get_ip)
-    if [ -z "$IP" ]; then
-        fail "无法获取公网 IP，请检查网络"
-        read -rp "  手动输入 IP: " IP
-        [ -z "$IP" ] && die "未输入 IP"
+configure_firewall() {
+    local port="$1"
+    if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw allow "$port" >/dev/null 2>&1 && ok "ufw 已放行端口 $port" || warn "ufw 放行失败，请手动处理"
+    elif command -v firewall-cmd &>/dev/null; then
+        firewall-cmd --permanent --add-port="$port/tcp" >/dev/null 2>&1 && \
+        firewall-cmd --reload >/dev/null 2>&1 && \
+        ok "firewalld 已放行端口 $port" || warn "firewalld 放行失败"
+    elif command -v iptables &>/dev/null; then
+        iptables -I INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null && \
+        ok "iptables 已放行端口 $port" || warn "iptables 放行失败"
+    else
+        warn "未检测到防火墙，请确保端口 $port 已在云服务商安全组中放行"
     fi
-    ok "公网 IP: $IP"
+}
 
-    # --- 3. 创建目录 ---
-    mkdir -p "$CONFIG_DIR" /var/log/xray
-
-    # --- 4. 生成 UUID ---
-    UUID=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen 2>/dev/null || \
-           python3 -c "import uuid; print(uuid.uuid4())" 2>/dev/null)
-    ok "UUID: $UUID"
-
-    # --- 5. 端口 ---
-    PORT="${PORT:-443}"
-    WSPATH="${WSPATH:-/ws}"
-
-    # --- 6. 安装 xray ---
+install_xray() {
     if [ -f "$XRAY_BIN" ]; then
         ok "xray 已安装"
-    else
-        info "正在下载 xray..."
-        XRAY_TMP=$(mktemp -d)
-        XRAY_URL="https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-${ARCH}.zip"
-
-        if ! curl -sSL --connect-timeout 30 -o "$XRAY_TMP/xray.zip" "$XRAY_URL"; then
-            die "xray 下载失败，请检查网络或尝试 ../install.sh 内本地安装"
-        fi
-
-        unzip -o "$XRAY_TMP/xray.zip" -d "$XRAY_TMP" > /dev/null 2>&1
-        mkdir -p "$XRAY_DIR"
-        mv "$XRAY_TMP/xray" "$XRAY_BIN"
-        chmod +x "$XRAY_BIN"
-        rm -rf "$XRAY_TMP"
-        ok "xray 安装完成"
+        return
     fi
-
-    # --- 7. 生成配置 ---
-    info "正在生成配置..."
-    cp "$INSTALL_DIR/templates/config.json" "$XRAY_CONFIG"
-    sed -i "s/443/$PORT/" "$XRAY_CONFIG"
-    sed -i "s|CHANGE_ME_UUID|$UUID|" "$XRAY_CONFIG"
-    sed -i "s|/ws|$WSPATH|" "$XRAY_CONFIG"
-    ok "配置文件: $XRAY_CONFIG"
-
-    # --- 8. 配置防火墙 ---
-    info "配置防火墙..."
-    if command -v ufw &>/dev/null && ufw status | grep -q "Status: active"; then
-        ufw allow "$PORT" >/dev/null 2>&1 && ok "ufw 已放行端口 $PORT" || warn "ufw 放行失败，请手动处理"
-    elif command -v firewall-cmd &>/dev/null; then
-        firewall-cmd --permanent --add-port="$PORT/tcp" >/dev/null 2>&1 && \
-        firewall-cmd --reload >/dev/null 2>&1 && \
-        ok "firewalld 已放行端口 $PORT" || warn "firewalld 放行失败"
-    elif command -v iptables &>/dev/null; then
-        iptables -I INPUT -p tcp --dport "$PORT" -j ACCEPT 2>/dev/null && \
-        ok "iptables 已放行端口 $PORT" || warn "iptables 放行失败"
-    else
-        warn "未检测到防火墙，请确保端口 $PORT 已在云服务商安全组中放行"
+    info "正在下载 xray..."
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    local url="https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-${ARCH}.zip"
+    if ! curl -sSL --connect-timeout 60 -o "$tmpdir/xray.zip" "$url"; then
+        rm -rf "$tmpdir"
+        die "xray 下载失败，请检查网络"
     fi
+    unzip -o "$tmpdir/xray.zip" -d "$tmpdir" > /dev/null 2>&1
+    mkdir -p "$XRAY_DIR"
+    mv "$tmpdir/xray" "$XRAY_BIN"
+    chmod +x "$XRAY_BIN"
+    rm -rf "$tmpdir"
+    ok "xray 安装完成"
+}
 
-    # --- 9. systemd 服务 ---
-    info "注册系统服务..."
+setup_systemd() {
     cat > "$XRAY_SERVICE" << XRAY_UNIT
 [Unit]
 Description=Xray Service (nano-proxy)
@@ -174,37 +138,202 @@ WantedBy=multi-user.target
 XRAY_UNIT
     systemctl daemon-reload
     ok "systemd 服务已注册"
+}
 
-    # --- 10. 启动 ---
-    info "启动 xray..."
-    systemctl enable xray >/dev/null 2>&1
+restart_xray() {
     systemctl restart xray
     sleep 1
-
-    # --- 11. 验证 ---
     if systemctl is-active --quiet xray; then
         ok "xray 运行中"
     else
         fail "xray 启动失败，查看日志: journalctl -u xray -n 20"
         exit 1
     fi
+}
 
-    if ss -tlnp | grep -q ":$PORT "; then
+# ============================================================
+# 生成 vmess 链接
+# ============================================================
+
+make_vmess_link() {
+    local ip="$1" port="$2" uuid="$3" path="$4" tls="$5"
+    local tls_flag=""
+    [ "$tls" = "on" ] && tls_flag="tls"
+
+    local json
+    json=$(cat << VMESS
+{"v":"2","ps":"nano-proxy-${ip}","add":"${ip}","port":"${port}","id":"${uuid}","aid":"0","scy":"auto","net":"ws","type":"none","host":"","path":"${path}","tls":"${tls_flag}","sni":"","alpn":""}
+VMESS
+)
+    echo -n "$json" | base64 -w 0 2>/dev/null || echo -n "$json" | base64
+}
+
+# ============================================================
+# init — 一键初始化
+# ============================================================
+
+cmd_init() {
+    need_root "init"
+
+    # 解析参数
+    local use_tls=""
+    local protocol="vmess"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --tls) use_tls="on"; shift ;;
+            --protocol) protocol="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+
+    echo ""
+    echo -e "${CYAN}╔══════════════════════════════════════╗${NC}"
+    echo -e "${CYAN}║     nano-proxy 一键初始化           ║${NC}"
+    echo -e "${CYAN}╚══════════════════════════════════════╝${NC}"
+    echo ""
+
+    # 1. 检测系统
+    detect_os
+    ok "系统检测: ${OS} (${ARCH})"
+
+    # 2. 获取 IP
+    info "正在获取公网 IP..."
+    IP=$(get_ip)
+    if [ -z "$IP" ]; then
+        fail "无法获取公网 IP"
+        read -rp "  手动输入 IP: " IP
+        [ -z "$IP" ] && die "未输入 IP"
+    fi
+    ok "公网 IP: $IP"
+
+    # 3. 创建目录
+    mkdir -p "$CONFIG_DIR" /var/log/xray
+
+    # 4. 生成 UUID
+    UUID=$(gen_uuid)
+    ok "UUID: $UUID"
+
+    # 5. 端口和路径
+    PORT="${PORT:-443}"
+    WSPATH="${WSPATH:-/ws}"
+
+    # 6. 安装 xray
+    install_xray
+
+    # --- Reality 协议 ---
+    if [ "$protocol" = "reality" ]; then
+        info "配置 Reality 协议..."
+
+        # 生成 x25519 密钥对
+        local keys
+        keys=$("$XRAY_BIN" x25519 2>/dev/null)
+        local private_key public_key
+        private_key=$(echo "$keys" | grep "Private" | awk '{print $3}')
+        public_key=$(echo "$keys" | grep "Public" | awk '{print $3}')
+
+        if [ -z "$private_key" ]; then
+            die "x25519 密钥生成失败，xray 版本可能不支持"
+        fi
+
+        # 生成 shortId
+        local short_id
+        short_id=$(head -c 8 /dev/urandom | xxd -p 2>/dev/null || \
+                   openssl rand -hex 8 2>/dev/null || \
+                   echo "6ba85179e30d4fc2")
+
+        # 默认 fallback: www.microsoft.com
+        local dest="www.microsoft.com:443"
+        local sni="www.microsoft.com"
+
+        cp "$INSTALL_DIR/templates/config-reality.json" "$XRAY_CONFIG"
+        sed -i "s/443/$PORT/" "$XRAY_CONFIG"
+        sed -i "s|CHANGE_ME_UUID|$UUID|" "$XRAY_CONFIG"
+        sed -i "s|CHANGE_ME_DEST|$dest|" "$XRAY_CONFIG"
+        sed -i "s|CHANGE_ME_SNI|$sni|" "$XRAY_CONFIG"
+        sed -i "s|CHANGE_ME_PRIVATE_KEY|$private_key|" "$XRAY_CONFIG"
+        sed -i "s|CHANGE_ME_SHORT_ID|$short_id|" "$XRAY_CONFIG"
+
+        ok "Reality 配置完成"
+
+        # 保存元信息
+        cat > "$CONFIG_DIR/info" << INFO
+IP=$IP
+PORT=$PORT
+UUID=$UUID
+PROTOCOL=reality
+PUBLIC_KEY=$public_key
+SHORT_ID=$short_id
+DEST=$dest
+SNI=$sni
+INFO
+
+        # 保存 clients
+        cat > "$CLIENTS_FILE" << CLIENTS
+default $UUID reality $IP
+CLIENTS
+
+    else
+        # --- vmess 协议 ---
+        info "配置 vmess+ws 协议..."
+
+        if [ "$use_tls" = "on" ]; then
+            # 生成自签证书
+            info "生成自签 TLS 证书..."
+            openssl req -x509 -newkey rsa:2048 -keyout "$CONFIG_DIR/key.pem" \
+                -out "$CONFIG_DIR/cert.pem" -days 3650 -nodes \
+                -subj "/CN=nano-proxy" >/dev/null 2>&1
+            ok "自签证书已生成"
+
+            cp "$INSTALL_DIR/templates/config-tls.json" "$XRAY_CONFIG"
+            sed -i "s|CHANGE_ME_UUID|$UUID|" "$XRAY_CONFIG"
+            sed -i "s|/ws|$WSPATH|" "$XRAY_CONFIG"
+            sed -i "s|/etc/nano-proxy/cert.pem|$CONFIG_DIR/cert.pem|" "$XRAY_CONFIG"
+            sed -i "s|/etc/nano-proxy/key.pem|$CONFIG_DIR/key.pem|" "$XRAY_CONFIG"
+            sed -i "s/443/$PORT/" "$XRAY_CONFIG"
+            ok "TLS 已启用"
+        else
+            cp "$INSTALL_DIR/templates/config.json" "$XRAY_CONFIG"
+            sed -i "s/443/$PORT/" "$XRAY_CONFIG"
+            sed -i "s|CHANGE_ME_UUID|$UUID|" "$XRAY_CONFIG"
+            sed -i "s|/ws|$WSPATH|" "$XRAY_CONFIG"
+        fi
+
+        ok "配置文件: $XRAY_CONFIG"
+
+        # 保存元信息
+        cat > "$CONFIG_DIR/info" << INFO
+IP=$IP
+PORT=$PORT
+UUID=$UUID
+WSPATH=$WSPATH
+PROTOCOL=vmess
+TLS=${use_tls:-off}
+INFO
+
+        # 保存 clients
+        cat > "$CLIENTS_FILE" << CLIENTS
+default $UUID vmess $IP
+CLIENTS
+    fi
+
+    # 防火墙
+    configure_firewall "$PORT"
+
+    # systemd
+    setup_systemd
+
+    # 启动
+    info "启动 xray..."
+    systemctl enable xray >/dev/null 2>&1
+    restart_xray
+
+    # 验证端口
+    if ss -tlnp 2>/dev/null | grep -q ":$PORT " || netstat -tlnp 2>/dev/null | grep -q ":$PORT "; then
         ok "端口 $PORT 监听正常"
     else
         warn "端口 $PORT 未检测到监听，请检查"
     fi
 
-    # --- 12. 保存元信息 ---
-    mkdir -p "$CONFIG_DIR"
-    cat > "$CONFIG_DIR/info" << INFO
-IP=$IP
-PORT=$PORT
-UUID=$UUID
-WSPATH=$WSPATH
-INFO
-
-    # --- 13. 输出连接信息 ---
     cmd_link
 }
 
@@ -213,17 +342,12 @@ INFO
 # ============================================================
 
 cmd_status() {
+    load_info
     detect_os
+
     echo ""
     echo -e "${CYAN}═══ nano-proxy 状态 ═══${NC}"
     echo ""
-
-    if [ -f "$CONFIG_DIR/info" ]; then
-        source "$CONFIG_DIR/info"
-    else
-        fail "未初始化，请先运行: sudo nano-proxy init"
-        exit 1
-    fi
 
     # xray 服务状态
     if systemctl is-active --quiet xray 2>/dev/null; then
@@ -232,14 +356,14 @@ cmd_status() {
         fail "xray 服务: 未运行"
     fi
 
-    # 端口监听
+    # 端口
     if ss -tlnp 2>/dev/null | grep -q ":$PORT " || netstat -tlnp 2>/dev/null | grep -q ":$PORT "; then
         ok "端口 $PORT: 监听中"
     else
         fail "端口 $PORT: 未监听"
     fi
 
-    # 开机自启
+    # 自启
     if systemctl is-enabled --quiet xray 2>/dev/null; then
         ok "开机自启: 已启用"
     else
@@ -249,17 +373,90 @@ cmd_status() {
     # 运行时间
     local uptime_str
     uptime_str=$(systemctl show xray -p ActiveEnterTimestamp 2>/dev/null | cut -d= -f2)
-    if [ -n "$uptime_str" ]; then
-        info "启动时间: $uptime_str"
+    [ -n "$uptime_str" ] && info "启动时间: $uptime_str"
+
+    echo ""
+    echo -e "  ${BOLD}配置信息${NC}"
+    echo -e "  OS:       ${OS}"
+    echo -e "  IP:       ${IP:-未知}"
+    echo -e "  端口:     ${PORT:-未知}"
+    echo -e "  协议:     ${PROTOCOL:-vmess}"
+
+    if [ "$PROTOCOL" = "reality" ]; then
+        echo -e "  伪装站:   ${SNI:-未知}"
+    else
+        echo -e "  WS路径:   ${WSPATH:-/ws}"
+        echo -e "  TLS:      ${TLS:-off}"
     fi
 
-    # 系统信息
+    # 客户端数量
+    if [ -f "$CLIENTS_FILE" ]; then
+        local count
+        count=$(grep -c -v '^$' "$CLIENTS_FILE" 2>/dev/null || echo 0)
+        info "客户端数: $count"
+    fi
+
     echo ""
-    echo -e "  ${BOLD}系统信息${NC}"
-    echo -e "  OS:     ${OS}"
-    echo -e "  IP:     ${IP:-未知}"
-    echo -e "  端口:   ${PORT:-未知}"
-    echo -e "  协议:   vmess + ws"
+}
+
+# ============================================================
+# stats — 流量统计
+# ============================================================
+
+cmd_stats() {
+    load_info
+
+    echo ""
+    echo -e "${CYAN}═══ 流量统计 ═══${NC}"
+    echo ""
+
+    # 检查 xray 是否开了 stats API
+    local stats_port=10085
+    if ! ss -tlnp 2>/dev/null | grep -q ":$stats_port "; then
+        warn "流量统计需要 xray API 端口，请在 config.json 中添加:"
+        echo ""
+        echo '  "stats": {},'
+        echo '  "api": {'
+        echo '    "tag": "api",'
+        echo '    "services": ["StatsService"]'
+        echo '  },'
+        echo '  "policy": {'
+        echo '    "system": {'
+        echo '      "statsInboundUplink": true,'
+        echo '      "statsInboundDownlink": true'
+        echo '    }'
+        echo '  },'
+        echo '  ... inbound 中添加 { "port": 10085, "protocol": "dokodemo-door", "settings": {"address": "127.0.0.1"}, "tag": "api" },'
+        echo '  ... routing rules 中添加 { "type": "field", "inboundTag": ["api"], "outboundTag": "api", ... }'
+        echo ""
+        echo -e "  详情参考: ${CYAN}https://xtls.github.io/config/stats.html${NC}"
+        return
+    fi
+
+    # 用 xray 查询流量
+    local traffic
+    traffic=$("$XRAY_BIN" api statsquery --server=127.0.0.1:$stats_port 2>/dev/null || true)
+
+    if [ -z "$traffic" ]; then
+        fail "无法获取流量数据"
+        return
+    fi
+
+    # 解析上行/下行
+    local uplink downlink
+    uplink=$(echo "$traffic" | grep "uplink" | tail -1 | sed 's/.*value: //')
+    downlink=$(echo "$traffic" | grep "downlink" | tail -1 | sed 's/.*value: //')
+
+    if [ -n "$uplink" ]; then
+        local up_mb
+        up_mb=$(echo "scale=2; $uplink / 1048576" | bc 2>/dev/null || echo "N/A")
+        echo -e "  上行: ${GREEN}${up_mb} MB${NC}"
+    fi
+    if [ -n "$downlink" ]; then
+        local down_mb
+        down_mb=$(echo "scale=2; $downlink / 1048576" | bc 2>/dev/null || echo "N/A")
+        echo -e "  下行: ${GREEN}${down_mb} MB${NC}"
+    fi
 
     echo ""
 }
@@ -269,53 +466,275 @@ cmd_status() {
 # ============================================================
 
 cmd_link() {
-    if [ ! -f "$CONFIG_DIR/info" ]; then
-        die "未初始化，请先运行: sudo nano-proxy init"
-    fi
-    source "$CONFIG_DIR/info"
-
-    # 生成 vmess 链接
-    local vmess_json vmess_b64
-    vmess_json=$(cat << VMESS
-{
-  "v": "2",
-  "ps": "nano-proxy-${IP}",
-  "add": "${IP}",
-  "port": "${PORT}",
-  "id": "${UUID}",
-  "aid": "0",
-  "scy": "auto",
-  "net": "ws",
-  "type": "none",
-  "host": "",
-  "path": "${WSPATH}",
-  "tls": "",
-  "sni": "",
-  "alpn": ""
-}
-VMESS
-)
-    vmess_b64=$(echo -n "$vmess_json" | base64 -w 0 2>/dev/null || echo -n "$vmess_json" | base64)
+    load_info
 
     echo ""
     echo -e "${CYAN}╔══════════════════════════════════════╗${NC}"
     echo -e "${CYAN}║         连接信息                     ║${NC}"
     echo -e "${CYAN}╚══════════════════════════════════════╝${NC}"
     echo ""
-    echo -e "  ${BOLD}📋 导入链接${NC} (复制到 v2rayTun 等客户端一键导入)"
+
+    if [ "$PROTOCOL" = "reality" ]; then
+        # vless reality 链接
+        local reality_link
+        reality_link="vless://${UUID}@${IP}:${PORT}?security=reality&encryption=none&pbk=${PUBLIC_KEY}&fp=chrome&type=tcp&flow=xtls-rprx-vision&sni=${SNI}&sid=${SHORT_ID}#nano-proxy-${IP}"
+        echo -e "  ${BOLD}📋 导入链接${NC}"
+        echo ""
+        echo -e "  ${GREEN}${reality_link}${NC}"
+        echo ""
+        echo -e "  ${BOLD}📝 手动参数${NC}"
+        echo -e "  协议:      vless + reality"
+        echo -e "  地址:      ${IP}"
+        echo -e "  端口:      ${PORT}"
+        echo -e "  UUID:      ${UUID}"
+        echo -e "  flow:      xtls-rprx-vision"
+        echo -e "  伪装站:    ${SNI}"
+        echo -e "  publicKey: ${PUBLIC_KEY}"
+        echo -e "  shortId:   ${SHORT_ID}"
+    else
+        # vmess 链接
+        local vmess_b64
+        vmess_b64=$(make_vmess_link "$IP" "$PORT" "$UUID" "$WSPATH" "${TLS:-off}")
+        echo -e "  ${BOLD}📋 导入链接${NC} (复制到 v2rayTun/V2RayN 一键导入)"
+        echo ""
+        echo -e "  ${GREEN}vmess://${vmess_b64}${NC}"
+        echo ""
+        echo -e "  ${BOLD}📝 手动参数${NC}"
+        echo -e "  协议:    vmess"
+        echo -e "  地址:    ${IP}"
+        echo -e "  端口:    ${PORT}"
+        echo -e "  UUID:    ${UUID}"
+        echo -e "  alterId: 0"
+        echo -e "  传输:    ws"
+        echo -e "  路径:    ${WSPATH}"
+        echo -e "  TLS:     ${TLS:-关闭}"
+
+        if [ "${TLS:-off}" = "on" ]; then
+            echo ""
+            echo -e "  ${YELLOW}💡 自签证书提示：${NC}"
+            echo -e "  自签证书不被浏览器信任，客户端请开启「跳过证书验证」或「allowInsecure」。"
+            echo -e "  套 CDN 的话不需要改这个。"
+        fi
+    fi
     echo ""
-    echo -e "  ${GREEN}vmess://${vmess_b64}${NC}"
-    echo ""
-    echo -e "  ${BOLD}📝 手动参数${NC}"
-    echo -e "  协议:   vmess"
-    echo -e "  地址:   ${IP}"
-    echo -e "  端口:   ${PORT}"
-    echo -e "  UUID:   ${UUID}"
-    echo -e "  alterId: 0"
-    echo -e "  传输:   ws"
-    echo -e "  路径:   ${WSPATH}"
-    echo -e "  TLS:    关闭（裸 ws）"
-    echo ""
+}
+
+# ============================================================
+# tls — 开启/关闭 TLS
+# ============================================================
+
+cmd_tls() {
+    need_root "tls"
+    load_info
+
+    local action="${1:-on}"
+    [ "$PROTOCOL" = "reality" ] && die "Reality 协议不支持此命令，请用 vmess 协议"
+
+    case "$action" in
+        on)
+            if [ "${TLS:-off}" = "on" ]; then
+                info "TLS 已经开启"
+                return
+            fi
+            # 生成自签证书
+            info "生成自签 TLS 证书..."
+            openssl req -x509 -newkey rsa:2048 -keyout "$CONFIG_DIR/key.pem" \
+                -out "$CONFIG_DIR/cert.pem" -days 3650 -nodes \
+                -subj "/CN=nano-proxy" >/dev/null 2>&1
+
+            # 切换到 TLS 模板
+            cp "$INSTALL_DIR/templates/config-tls.json" "$XRAY_CONFIG"
+            sed -i "s|CHANGE_ME_UUID|$UUID|" "$XRAY_CONFIG"
+            sed -i "s|/ws|$WSPATH|" "$XRAY_CONFIG"
+            sed -i "s|/etc/nano-proxy/cert.pem|$CONFIG_DIR/cert.pem|" "$XRAY_CONFIG"
+            sed -i "s|/etc/nano-proxy/key.pem|$CONFIG_DIR/key.pem|" "$XRAY_CONFIG"
+            sed -i "s/443/$PORT/" "$XRAY_CONFIG"
+
+            sed -i "s/TLS=.*/TLS=on/" "$CONFIG_DIR/info"
+            restart_xray
+            ok "TLS 已开启"
+            cmd_link
+            ;;
+        off)
+            if [ "${TLS:-off}" = "off" ]; then
+                info "TLS 已经关闭"
+                return
+            fi
+            # 切回无 TLS 模板
+            cp "$INSTALL_DIR/templates/config.json" "$XRAY_CONFIG"
+            sed -i "s/443/$PORT/" "$XRAY_CONFIG"
+            sed -i "s|CHANGE_ME_UUID|$UUID|" "$XRAY_CONFIG"
+            sed -i "s|/ws|$WSPATH|" "$XRAY_CONFIG"
+
+            sed -i "s/TLS=.*/TLS=off/" "$CONFIG_DIR/info"
+            restart_xray
+            ok "TLS 已关闭"
+            cmd_link
+            ;;
+        *)
+            die "用法: nano-proxy tls <on|off>"
+            ;;
+    esac
+}
+
+# ============================================================
+# client — 客户端管理
+# ============================================================
+
+cmd_client() {
+    load_info
+
+    local action="$1"
+    local name="$2"
+
+    case "$action" in
+        add)
+            [ -z "$name" ] && die "用法: nano-proxy client add <名称>"
+            # 检查重名
+            if grep -q "^$name " "$CLIENTS_FILE" 2>/dev/null; then
+                die "客户端 '$name' 已存在"
+            fi
+
+            local new_uuid
+            new_uuid=$(gen_uuid)
+            echo "$name $new_uuid $PROTOCOL $IP" >> "$CLIENTS_FILE"
+
+            # 添加到 xray config（vmess 模式）
+            if [ "$PROTOCOL" = "vmess" ]; then
+                # 在 clients 数组中追加
+                local client_entry="{\"id\": \"$new_uuid\", \"alterId\": 0}"
+                sed -i "/\"clients\": \[/a\\        $client_entry," "$XRAY_CONFIG"
+            fi
+
+            restart_xray
+            ok "客户端 '$name' 已添加"
+            echo ""
+            echo -e "  UUID: ${GREEN}${new_uuid}${NC}"
+            echo -e "  使用: ${CYAN}nano-proxy link --client $name${NC}"
+            ;;
+
+        list)
+            echo ""
+            echo -e "${CYAN}═══ 客户端列表 ═══${NC}"
+            echo ""
+            if [ -f "$CLIENTS_FILE" ] && [ -s "$CLIENTS_FILE" ]; then
+                printf "  %-15s %-40s %s\n" "名称" "UUID" "协议"
+                echo "  $(printf '━%.0s' {1..75})"
+                while read -r n u p _; do
+                    [ -z "$n" ] && continue
+                    printf "  ${GREEN}%-15s${NC} %-40s %s\n" "$n" "$u" "$p"
+                done < "$CLIENTS_FILE"
+            else
+                info "没有客户端"
+            fi
+            echo ""
+            ;;
+
+        remove)
+            [ -z "$name" ] && die "用法: nano-proxy client remove <名称>"
+            if [ "$name" = "default" ]; then
+                die "不能删除 default 客户端"
+            fi
+            if ! grep -q "^$name " "$CLIENTS_FILE"; then
+                die "客户端 '$name' 不存在"
+            fi
+
+            local rm_uuid
+            rm_uuid=$(grep "^$name " "$CLIENTS_FILE" | awk '{print $2}')
+            sed -i "/^$name /d" "$CLIENTS_FILE"
+
+            # 从 xray config 中移除
+            sed -i "/\"id\": \"$rm_uuid\"/d" "$XRAY_CONFIG"
+
+            restart_xray
+            ok "客户端 '$name' 已删除"
+            ;;
+
+        *)
+            die "用法: nano-proxy client <add|list|remove>"
+            ;;
+    esac
+}
+
+# ============================================================
+# protocol — 切换协议
+# ============================================================
+
+cmd_protocol() {
+    need_root "protocol"
+    load_info
+
+    local new_proto="$1"
+
+    if [ "$new_proto" = "$PROTOCOL" ]; then
+        info "已经是 $PROTOCOL 协议"
+        return
+    fi
+
+    case "$new_proto" in
+        reality)
+            echo ""
+            echo -e "${YELLOW}⚠️  切换到 Reality 将生成新密钥，需要更新客户端连接信息${NC}"
+            read -rp "  继续? [y/N] " confirm
+            [[ ! "$confirm" =~ ^[Yy]$ ]] && die "已取消"
+
+            # 生成密钥
+            local keys
+            keys=$("$XRAY_BIN" x25519 2>/dev/null)
+            local private_key public_key
+            private_key=$(echo "$keys" | grep "Private" | awk '{print $3}')
+            public_key=$(echo "$keys" | grep "Public" | awk '{print $3}')
+
+            local short_id
+            short_id=$(head -c 8 /dev/urandom | xxd -p 2>/dev/null || \
+                       openssl rand -hex 8 2>/dev/null || \
+                       echo "6ba85179e30d4fc2")
+
+            local dest="www.microsoft.com:443"
+            local sni="www.microsoft.com"
+
+            cp "$INSTALL_DIR/templates/config-reality.json" "$XRAY_CONFIG"
+            sed -i "s/443/$PORT/" "$XRAY_CONFIG"
+            sed -i "s|CHANGE_ME_UUID|$UUID|" "$XRAY_CONFIG"
+            sed -i "s|CHANGE_ME_DEST|$dest|" "$XRAY_CONFIG"
+            sed -i "s|CHANGE_ME_SNI|$sni|" "$XRAY_CONFIG"
+            sed -i "s|CHANGE_ME_PRIVATE_KEY|$private_key|" "$XRAY_CONFIG"
+            sed -i "s|CHANGE_ME_SHORT_ID|$short_id|" "$XRAY_CONFIG"
+
+            sed -i "s/PROTOCOL=.*/PROTOCOL=reality/" "$CONFIG_DIR/info"
+            sed -i "s/TLS=.*//" "$CONFIG_DIR/info"
+            echo "PUBLIC_KEY=$public_key" >> "$CONFIG_DIR/info"
+            echo "SHORT_ID=$short_id" >> "$CONFIG_DIR/info"
+            echo "DEST=$dest" >> "$CONFIG_DIR/info"
+            echo "SNI=$sni" >> "$CONFIG_DIR/info"
+
+            restart_xray
+            ok "已切换到 Reality 协议"
+            cmd_link
+            ;;
+
+        vmess)
+            cp "$INSTALL_DIR/templates/config.json" "$XRAY_CONFIG"
+            sed -i "s/443/$PORT/" "$XRAY_CONFIG"
+            sed -i "s|CHANGE_ME_UUID|$UUID|" "$XRAY_CONFIG"
+            sed -i "s|/ws|${WSPATH:-/ws}|" "$XRAY_CONFIG"
+
+            sed -i "s/PROTOCOL=.*/PROTOCOL=vmess/" "$CONFIG_DIR/info"
+            sed -i "s/TLS=.*/TLS=off/" "$CONFIG_DIR/info"
+            sed -i "/PUBLIC_KEY=/d" "$CONFIG_DIR/info"
+            sed -i "/SHORT_ID=/d" "$CONFIG_DIR/info"
+            sed -i "/DEST=/d" "$CONFIG_DIR/info"
+            sed -i "/SNI=/d" "$CONFIG_DIR/info"
+
+            restart_xray
+            ok "已切换到 vmess+ws 协议"
+            cmd_link
+            ;;
+
+        *)
+            die "用法: nano-proxy protocol <vmess|reality>"
+            ;;
+    esac
 }
 
 # ============================================================
@@ -342,9 +761,8 @@ cmd_uninstall() {
     rm -rf "$CONFIG_DIR"             && ok "已删除配置文件"
     rm -f "$BIN_DIR/nano-proxy"      && ok "已删除命令链接"
 
-    # 可选：关端口
     local port="${PORT:-443}"
-    if command -v ufw &>/dev/null && ufw status | grep -q "Status: active"; then
+    if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
         ufw delete allow "$port" >/dev/null 2>&1 || true
     fi
 
@@ -354,60 +772,36 @@ cmd_uninstall() {
 }
 
 # ============================================================
-# config — 修改配置
-# ============================================================
-
-cmd_config() {
-    local action="$1"
-    shift
-
-    case "$action" in
-        port)
-            [[ -z "$1" ]] && die "用法: nano-proxy config port <端口号>"
-            local new_port="$1"
-            sed -i "s/\"port\": [0-9]*/\"port\": $new_port/" "$XRAY_CONFIG"
-            sed -i "s/PORT=.*/PORT=$new_port/" "$CONFIG_DIR/info"
-            systemctl restart xray
-            ok "端口已改为 $new_port"
-            ;;
-        path)
-            [[ -z "$1" ]] && die "用法: nano-proxy config path <路径>"
-            local new_path="$1"
-            [[ "$new_path" != /* ]] && new_path="/$new_path"
-            sed -i "s|\"path\": \".*\"|\"path\": \"$new_path\"|" "$XRAY_CONFIG"
-            sed -i "s|WSPATH=.*|WSPATH=$new_path|" "$CONFIG_DIR/info"
-            systemctl restart xray
-            ok "ws 路径已改为 $new_path"
-            cmd_link
-            ;;
-        *)
-            die "用法: nano-proxy config <port|path> <值>"
-            ;;
-    esac
-}
-
-# ============================================================
 # help
 # ============================================================
 
 cmd_help() {
     echo ""
-    echo -e "${CYAN}nano-proxy${NC} — 一条命令部署代理服务器"
+    echo -e "${CYAN}╔══════════════════════════════════════╗${NC}"
+    echo -e "${CYAN}║  nano-proxy — 一条命令部署代理     ║${NC}"
+    echo -e "${CYAN}╚══════════════════════════════════════╝${NC}"
     echo ""
     echo -e "  ${BOLD}命令:${NC}"
-    echo -e "  ${GREEN}init${NC}        一键部署代理服务器"
-    echo -e "  ${GREEN}status${NC}      查看运行状态"
-    echo -e "  ${GREEN}link${NC}        查看连接信息 / 导入链接"
-    echo -e "  ${GREEN}uninstall${NC}   卸载并清理所有配置"
-    echo -e "  ${GREEN}config${NC}      修改配置 (port / path)"
-    echo -e "  ${GREEN}help${NC}        显示此帮助"
+    echo ""
+    echo -e "  ${GREEN}init${NC}         一键部署  [--tls] [--protocol vmess|reality]"
+    echo -e "  ${GREEN}status${NC}       查看运行状态"
+    echo -e "  ${GREEN}link${NC}         查看连接信息 / 导入链接"
+    echo -e "  ${GREEN}stats${NC}        查看流量统计"
+    echo -e ""
+    echo -e "  ${GREEN}tls${NC}          开启/关闭 TLS  [on|off]"
+    echo -e "  ${GREEN}protocol${NC}     切换协议       [vmess|reality]"
+    echo -e "  ${GREEN}client${NC}       客户端管理     [add|list|remove] <名称>"
+    echo -e ""
+    echo -e "  ${GREEN}uninstall${NC}    卸载清理"
+    echo -e "  ${GREEN}help${NC}         显示此帮助"
     echo ""
     echo -e "  ${BOLD}示例:${NC}"
-    echo -e "  sudo nano-proxy init              # 一键初始化"
-    echo -e "  nano-proxy status                 # 查看状态"
-    echo -e "  sudo nano-proxy config port 8443  # 改端口"
-    echo -e "  sudo nano-proxy config path /secret # 改 ws 路径"
-    echo -e "  sudo nano-proxy uninstall         # 卸载"
+    echo -e "  sudo nano-proxy init                          # vmess+ws（默认）"
+    echo -e "  sudo nano-proxy init --tls                    # vmess+ws+tls（套CDN用）"
+    echo -e "  sudo nano-proxy init --protocol reality       # vless+reality"
+    echo -e "  sudo nano-proxy client add phone              # 为手机添加独立UUID"
+    echo -e "  sudo nano-proxy tls on                        # 开启TLS"
+    echo -e "  sudo nano-proxy protocol reality              # 切换到reality"
     echo ""
 }
 
@@ -416,11 +810,14 @@ cmd_help() {
 # ============================================================
 
 case "${1:-}" in
-    init)      cmd_init ;;
+    init)      shift; cmd_init "$@" ;;
     status)    cmd_status ;;
+    stats)     cmd_stats ;;
     link)      cmd_link ;;
+    tls)       shift; cmd_tls "$@" ;;
+    protocol)  shift; cmd_protocol "$@" ;;
+    client)    shift; cmd_client "$@" ;;
     uninstall) cmd_uninstall ;;
-    config)    cmd_config "${@:2}" ;;
     help|--help|-h) cmd_help ;;
     *)
         echo ""
